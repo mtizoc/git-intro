@@ -2,15 +2,26 @@
 """
 Parse WLC show-running-config 2.4 GHz RF profiles and create them in Catalyst Center.
 
-WLC stanza example:
+WLC stanza example (from show run all):
     ap dot11 24ghz rf-profile Garage-RF-802.11bg
      channel add 1
      channel add 6
-     coverage voice rssi threshold -70
-     high-density rx-sop threshold custom -79
+     channel add 11
+     coverage data rssi threshold -75
+     coverage voice rssi threshold -67
+     coverage exception 60
+     coverage level 3
+     high-density clients count 200
+     high-density rx-sop threshold medium
+     dot11ax spatial-reuse obss-pd non-srg-max -62
+     dot11ax spatial-reuse obss-pd srg srg-max -62
+     dot11ax spatial-reuse obss-pd srg srg-min -82
      rate RATE_12M mandatory
-     rate RATE_11M supported
-     trap threshold clients 70
+     rate RATE_24M supported
+     trap threshold clients 25
+     tx-power max 30
+     tx-power min 7
+     tx-power v1 threshold -70
      no shutdown
 
 Catalyst Center API:
@@ -55,7 +66,18 @@ RX_SOP_MAP = {
     "auto": "AUTO",
 }
 
-PROFILE_HEADER = re.compile(r"^ap dot11 24ghz rf-profile (?P<name>\S+)\s*$")
+PROFILE_HEADER_24 = re.compile(r"^ap dot11 24ghz rf-profile (?P<name>\S+)\s*$")
+PROFILE_HEADER_OTHER = re.compile(r"^ap dot11 (?:5ghz|6ghz) rf-profile \S+\s*$")
+GLOBAL_AP_DOT11 = re.compile(r"^ap dot11 (?:24ghz|5ghz|6ghz) \S")
+
+
+@dataclass
+class SpatialReuseSettings:
+    non_srg_enabled: bool | None = None
+    non_srg_max_threshold: int | None = None
+    srg_enabled: bool | None = None
+    srg_max_threshold: int | None = None
+    srg_min_threshold: int | None = None
 
 
 @dataclass
@@ -71,9 +93,12 @@ class WlcRfProfile24:
     coverage_client_level: int | None = None
     rx_sop: str | None = None
     rx_sop_custom: int | None = None
-    max_clients: int | None = None
+    high_density_client_count: int | None = None
+    trap_client_threshold: int | None = None
     min_power_level: int | None = None
+    max_power_level: int | None = None
     power_threshold_v1: int | None = None
+    spatial_reuse: SpatialReuseSettings = field(default_factory=SpatialReuseSettings)
     shutdown: bool = False
 
 
@@ -86,6 +111,29 @@ def _sort_rates(rate_tokens: set[str]) -> list[str]:
     return [WLC_RATE_MAP[t] for t in sorted(rate_tokens, key=key)]
 
 
+def _flush_profile(profiles: list[WlcRfProfile24], current: WlcRfProfile24 | None) -> None:
+    if current is not None:
+        profiles.append(current)
+
+
+def _apply_spatial_reuse_line(profile: WlcRfProfile24, line: str) -> None:
+    sr = profile.spatial_reuse
+    if line == "no dot11ax spatial-reuse obss-pd":
+        sr.non_srg_enabled = False
+        sr.srg_enabled = False
+    elif line == "no dot11ax spatial-reuse obss-pd srg":
+        sr.srg_enabled = False
+    elif m := re.match(r"^dot11ax spatial-reuse obss-pd non-srg-max (-?\d+)$", line):
+        sr.non_srg_enabled = True
+        sr.non_srg_max_threshold = int(m.group(1))
+    elif m := re.match(r"^dot11ax spatial-reuse obss-pd srg srg-max (-?\d+)$", line):
+        sr.srg_enabled = True
+        sr.srg_max_threshold = int(m.group(1))
+    elif m := re.match(r"^dot11ax spatial-reuse obss-pd srg srg-min (-?\d+)$", line):
+        sr.srg_enabled = True
+        sr.srg_min_threshold = int(m.group(1))
+
+
 def parse_wlc_rf_profiles_24ghz(config_text: str) -> list[WlcRfProfile24]:
     """Extract all ap dot11 24ghz rf-profile blocks from WLC show run output."""
     profiles: list[WlcRfProfile24] = []
@@ -96,25 +144,23 @@ def parse_wlc_rf_profiles_24ghz(config_text: str) -> list[WlcRfProfile24]:
         if not line or line.startswith("!"):
             continue
 
-        header = PROFILE_HEADER.match(line)
+        header = PROFILE_HEADER_24.match(line)
         if header:
-            if current is not None:
-                profiles.append(current)
+            _flush_profile(profiles, current)
             current = WlcRfProfile24(name=header.group("name"))
             continue
 
-        if current is None:
-            continue
-
-        # Stop collecting when another top-level ap/rf stanza begins.
-        if line.startswith("ap dot11 ") and " rf-profile " in line:
-            profiles.append(current)
-            current = WlcRfProfile24(name=line.split()[-1])
+        if PROFILE_HEADER_OTHER.match(line) or GLOBAL_AP_DOT11.match(line):
+            _flush_profile(profiles, current)
+            current = None
             continue
 
         if line.startswith("ap ") and " rf-profile " not in line:
-            profiles.append(current)
+            _flush_profile(profiles, current)
             current = None
+            continue
+
+        if current is None:
             continue
 
         if m := re.match(r"^channel add (\d+)$", line):
@@ -143,6 +189,8 @@ def parse_wlc_rf_profiles_24ghz(config_text: str) -> list[WlcRfProfile24]:
             current.coverage_exception = int(m.group(1))
         elif m := re.match(r"^coverage level (\d+)$", line):
             current.coverage_client_level = int(m.group(1))
+        elif m := re.match(r"^high-density clients count (\d+)$", line):
+            current.high_density_client_count = int(m.group(1))
         elif m := re.match(r"^high-density rx-sop threshold custom (-?\d+)$", line):
             current.rx_sop = "CUSTOM"
             current.rx_sop_custom = int(m.group(1))
@@ -150,19 +198,23 @@ def parse_wlc_rf_profiles_24ghz(config_text: str) -> list[WlcRfProfile24]:
             level = m.group(1).lower()
             current.rx_sop = RX_SOP_MAP.get(level, level.upper())
         elif m := re.match(r"^trap threshold clients (\d+)$", line):
-            current.max_clients = int(m.group(1))
+            current.trap_client_threshold = int(m.group(1))
         elif m := re.match(r"^tx-power min (\d+)$", line):
             current.min_power_level = int(m.group(1))
+        elif m := re.match(r"^tx-power max (\d+)$", line):
+            current.max_power_level = int(m.group(1))
         elif m := re.match(r"^tx-power v1 threshold (-?\d+)$", line):
             current.power_threshold_v1 = int(m.group(1))
+        elif line.startswith("dot11ax spatial-reuse obss-pd") or line.startswith(
+            "no dot11ax spatial-reuse obss-pd"
+        ):
+            _apply_spatial_reuse_line(current, line)
         elif line == "shutdown":
             current.shutdown = True
         elif line == "no shutdown":
             current.shutdown = False
 
-    if current is not None:
-        profiles.append(current)
-
+    _flush_profile(profiles, current)
     return profiles
 
 
@@ -196,10 +248,29 @@ def wlc_profile_to_catalyst_payload(profile: WlcRfProfile24) -> dict[str, Any]:
 
     if profile.min_power_level is not None:
         radio_b["minPowerLevel"] = profile.min_power_level
+    if profile.max_power_level is not None:
+        radio_b["maxPowerLevel"] = profile.max_power_level
     if profile.power_threshold_v1 is not None:
         radio_b["powerThresholdV1"] = profile.power_threshold_v1
-    if profile.max_clients is not None:
-        radio_b["maxRadioClients"] = profile.max_clients
+
+    max_clients = profile.high_density_client_count or profile.trap_client_threshold
+    if max_clients is not None:
+        radio_b["maxRadioClients"] = max_clients
+
+    sr = profile.spatial_reuse
+    spatial: dict[str, Any] = {}
+    if sr.non_srg_enabled is not None:
+        spatial["dot11axNonSrgObssPacketDetect"] = sr.non_srg_enabled
+    if sr.non_srg_max_threshold is not None:
+        spatial["dot11axNonSrgObssPacketDetectMaxThreshold"] = sr.non_srg_max_threshold
+    if sr.srg_enabled is not None:
+        spatial["dot11axSrgObssPacketDetect"] = sr.srg_enabled
+    if sr.srg_min_threshold is not None:
+        spatial["dot11axSrgObssPacketDetectMinThreshold"] = sr.srg_min_threshold
+    if sr.srg_max_threshold is not None:
+        spatial["dot11axSrgObssPacketDetectMaxThreshold"] = sr.srg_max_threshold
+    if spatial:
+        radio_b["spatialReuseProperties"] = spatial
 
     chd: dict[str, int] = {}
     if profile.coverage_client_level is not None:
